@@ -1,0 +1,153 @@
+(index=sbb_tms-shop_internal_int_events OR index=sbb_tms-capacityplanner_internal_int_events)
+AND openshift_namespace=*-TEST ```Filter only relevant stage```
+AND marker=applicationLog
+AND poi=* ```only consider log lines with the field "poi"```
+| eval t=strftime(_time, "%H:%M:%S.%3N" ) ```Add timestamp to each line (because _time is discarded when using transaction)```
+| rex field=openshift_namespace "\w+-(?<stage>\w+)$" ```parse STAGE from openshift_namespace field```
+| eval pathRequestId=coalesce(pathRequestId,PathRequest) ``` correction for fieldname in POT logs ```
+| eval referenceTrainId=coalesce(referenceTrainId,TrainId) ``` correction for fieldname in POT logs ```
+| rex field=referenceTrainId mode=sed "s/\_//g"  ```remove underline in referenceTrainId value```
+| rex field=pathRequestId mode=sed "s/\_//g" ```remove underline in pathRequestId value```    
+| rex field=pathId mode=sed "s/\_//g"  ```remove underline in pathId value```
+| eval dailyReferenceTrainId = substr(dailyReferenceTrainId, 1, len(dailyReferenceTrainId)-8)  ```cpex out logs dailyReferenceTrainId. remove last 8 characters to get the non-daily version ```
+| eval referenceTrainId=coalesce(referenceTrainId,dailyReferenceTrainId) ```copy dailyReferenceTrainId value in referenceTrainId. Create if necessary ```
+| spath input=_raw output=operationalDaysFromJson path=operationalDays{} ```read in operationalDays from json formated events and store them in operationalDaysFromJson ```
+| eval operationalDays = replace (operationalDays , "\[" , "")  ```remove [ for events that store operationalDays in the form operationalDays="[day1, day2]". No beginning and trailing "" are needed ```
+| eval operationalDays = replace (operationalDays , "\]" , "")  ```remove ] for events that store operationalDays in the form operationalDays="[day1, day2]". No beginning and trailing "" are needed  ```
+| eval operationalDays = replace (operationalDays , "," , " ")  ```replace comma "," with space " " in operationalDays ```
+| makemv delim=" " operationalDays  ```make operationalDays a multivalue field. space is the default deliminator ```
+| eval pathRequestId = mvindex(pathRequestId, 0)  ```Some Log entries have more than one pathRequestId field ```
+| eval operationalDays=mvappend(operationalDay, operationalDays) ```append single operationalDay to the operationalDays multivalue field```
+| eval operationalDays=mvappend(operationalDaysFromJson, operationalDays) ```append operationalDaysFromJson to the existing multivalue field operationalDays```
+| where NOT like(capacityBundleKey, "SCENARIO-%") ```ignore tests from capaplan```
+| where NOT like(capacityBundleKey, "IMP-BUNDLE-%") ```ignore big scenario tests from capatimetable```
+| where NOT like(planningSphereId, "capatimetable-monitoring-%") ```ignore monitoring tests from capatimetable```
+| where NOT like(capacityBundleKey, "MDS_%") ```ignore model day set tests from capatimetable```
+| transaction referenceTrainId pathRequestId capacityBundleKey planningSphereId mvlist="poi t abbl3" maxspan=120m maxevents=10000  ```correlate attributes to a single transaction```
+| eval capacityId= mvjoin(capacityId, ",")  ```the transaction bundles multiple capacityIds withe the same capacityBundleKey. Make a comma separated string of the capacityIds to s```
+| eval ids=mvappend(
+```add interesting IDs to the id column```
+"referenceTrainId:".referenceTrainId,
+"pathRequestId:".pathRequestId,
+"pathOrderDemandId:".pathOrderDemandId,
+"pathId:".pathId,
+"planningandAllocationOrderId:".planningandAllocationOrderId,
+"planningUnitRequestId:".planningUnitRequestId,
+"capacityOrderDemandId:".capacityOrderDemandId,
+"capacityModificationRequestId:".capacityModificationRequestId
+)
+| sort -_time
+
+| eval reversedPoi = mvreverse(poi)
+
+| eval first = mvfind(poi, "PathRequestMessageReceivedEvent")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "CapacityRequestSentEvent")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval orderAdapterRequestDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "PathRequestMessageReceivedEvent")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "CapacityRequestSentEvent")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval processManagerRequestDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "capacityRequestIn")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "planningAndAllocationOrderOut")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval processManagerRequestDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "PlanningAndAllocationOrderRequestReceived")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "PlanningUnitRequestSent")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval changeManagerRequestDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "PlanningUnitRequestReceived")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "SolutionRequestSent")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval workunitRequestDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "CapacityDemandReceived")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "CapacityOccupancyCreated")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval plannerDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "SolutionResponseReceived")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "CapacityModificationRequestSent")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval workUnitReceivePlanDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "capacitymodificationIn")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "capacitymodificationOut")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval timetableDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "CapacityModificationResponseReceived")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "PlanningUnitResponseSent")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval workunitResponseDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval first = mvfind(poi, "PlanningUnitResponseReceived")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval reversedFirst = mvfind(reversedPoi, "PlanningAndAllocationResultSent")
+| eval last = mvcount(poi) - reversedFirst - 1
+| eval timeEnd = mvindex(t, last)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval changeManagerResponseDuration = epocheTimeEnd - epocheTimeBegin
+
+``` The processmanager sends for every draft order status change an event to the OrderAdapter. Take only the first event ``` 
+| eval first = mvfind(poi, "planningAndAllocationOrderIn")
+| eval timeBegin = mvindex(t, first)
+| eval epocheTimeBegin = strptime(timeBegin, "%H:%M:%S.%3N")
+| eval first2 = mvfind(poi, "capacityResponseOut")
+| eval timeEnd = mvindex(t, first2)
+| eval epocheTimeEnd= strptime(timeEnd, "%H:%M:%S.%3N")
+| eval processManagerResponseDuration = epocheTimeEnd - epocheTimeBegin
+
+| eval totalDuration = if(isnull(orderAdapterRequestDuration), 0, orderAdapterRequestDuration) + if(isnull(processManagerRequestDuration), 0,processManagerRequestDuration)  + if(isnull(changeManagerRequestDuration), 0,changeManagerRequestDuration)  + if(isnull(workunitRequestDuration),0,workunitRequestDuration) + if(isnull(plannerDuration), 0,plannerDuration)  + if(isnull(workUnitReceivePlanDuration), 0,workUnitReceivePlanDuration) + if(isnull(timetableDuration), 0,timetableDuration)  + if(isnull(workunitResponseDuration), 0,workunitResponseDuration)  + if(isnull(changeManagerResponseDuration), 0, changeManagerResponseDuration) + if(isnull(processManagerResponseDuration), 0, processManagerResponseDuration) 
+| eval totalDuration = tostring(totalDuration, "duration")
+| eval daysCount = mvcount(operationalDays)
+
+| eval firstPoi = mvindex(poi, 0)
+| eval firstAbbl3 = mvindex(abbl3, 0)
+| eval lastPoi = mvindex(poi, -1)
+| eval lastAbbl3 = mvindex(abbl3, -1)
+
+| eval firstTime = mvindex(t, -0)
+
+| table stage firstTime firstAbbl3 firstPoi lastAbbl3 lastPoi  capacityBundleKey referenceTrainId planningSphereId daysCount totalDuration orderAdapterRequestDuration processManagerRequestDuration changeManagerRequestDuration workunitRequestDuration plannerDuration workUnitReceivePlanDuration timetableDuration workunitResponseDuration changeManagerResponseDuration processManagerResponseDuration
